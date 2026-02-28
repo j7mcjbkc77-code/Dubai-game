@@ -1,0 +1,579 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>Kuli's Journey — Flappy</title>
+  <style>
+    :root{
+      --gold:#d4af37;
+      --card: rgba(0,0,0,.45);
+      --stroke: rgba(255,255,255,.12);
+    }
+    html,body{
+      height:100%;
+      margin:0;
+      background: radial-gradient(1200px 700px at 50% 30%, #1a1a1a 0%, #050505 60%, #000 100%);
+      color:#fff;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+      overflow:hidden;
+      user-select:none;
+      -webkit-user-select:none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .wrap{
+      height:100%;
+      display:grid;
+      place-items:center;
+      padding:16px;
+      box-sizing:border-box;
+    }
+    .frame{
+      width:min(92vw, 520px);
+      aspect-ratio: 2 / 3;
+      border-radius:18px;
+      position:relative;
+      box-shadow: 0 30px 90px rgba(0,0,0,.65),
+                  0 0 0 1px rgba(255,255,255,.06) inset,
+                  0 0 60px rgba(212,175,55,.08);
+      background: linear-gradient(180deg, rgba(255,255,255,.04), rgba(255,255,255,.01));
+      overflow:hidden;
+    }
+    canvas{
+      width:100%;
+      height:100%;
+      display:block;
+      background:#000;
+    }
+    .hud{
+      position:absolute;
+      top:10px; left:10px; right:10px;
+      display:flex;
+      justify-content:space-between;
+      gap:10px;
+      pointer-events:none;
+      z-index:3;
+    }
+    .chip{
+      padding:8px 12px;
+      border-radius:999px;
+      background: rgba(0,0,0,.35);
+      border:1px solid rgba(255,255,255,.12);
+      backdrop-filter: blur(10px);
+      font-weight:700;
+      letter-spacing:.3px;
+      font-size:13px;
+    }
+    .chip b{ color: var(--gold); }
+    .hint{
+      position:absolute;
+      bottom:10px; left:10px; right:10px;
+      text-align:center;
+      font-size:12px;
+      opacity:.8;
+      z-index:3;
+      pointer-events:none;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="frame">
+      <div class="hud">
+        <div class="chip">Score: <b id="score">0</b></div>
+        <div class="chip">High: <b id="high">0</b></div>
+      </div>
+      <canvas id="game" width="400" height="600"></canvas>
+      <div class="hint">Tap / Click / Space — прыжок • R — ещё раз</div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d', { alpha:false });
+  const W = canvas.width, H = canvas.height;
+
+  const bgImage = new Image();
+  bgImage.src = "dubai.jpg";
+
+  const playerImg = new Image()
+  playerImg.src = "meryem.png";
+  // roundRect polyfill
+  if (!CanvasRenderingContext2D.prototype.roundRect) {
+    CanvasRenderingContext2D.prototype.roundRect = function(x, y, w, h, r) {
+      r = Math.min(r, w/2, h/2);
+      this.beginPath();
+      this.moveTo(x+r, y);
+      this.arcTo(x+w, y, x+w, y+h, r);
+      this.arcTo(x+w, y+h, x, y+h, r);
+      this.arcTo(x, y+h, x, y, r);
+      this.arcTo(x, y, x+w, y, r);
+      this.closePath();
+      return this;
+    };
+  }
+
+  const scoreEl = document.getElementById('score');
+  const highEl  = document.getElementById('high');
+
+  const HS_KEY = 'kulis_journey_highscore';
+  let highScore = Number(localStorage.getItem(HS_KEY) || 0);
+  highEl.textContent = String(highScore);
+
+  // Audio
+  let audioCtx = null;
+  function ensureAudio(){
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume().catch(()=>{});
+  }
+  function beep(freq=660, duration=0.06, type='sine', gain=0.2){
+    if (!audioCtx) return;
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type;
+    o.frequency.value = freq;
+    g.gain.value = gain;
+    o.connect(g);
+    g.connect(audioCtx.destination);
+    o.start();
+    o.stop(audioCtx.currentTime + duration);
+  }
+
+  // States
+  const State = { INTRO:'intro', START:'start', PLAY:'play', OVER:'over' };
+  let state = State.INTRO;
+  let pulse = 0;
+  // Background particles
+  const bg = {
+    clouds: Array.from({length:6}, () => ({
+      x: Math.random()*W, y: 50+Math.random()*120,
+      r: 18+Math.random()*22,
+      s: 0.12+Math.random()*0.25
+    })),
+    dust: Array.from({length:40}, () => ({
+      x: Math.random()*W, y: 360+Math.random()*240,
+      r: 0.8+Math.random()*2.2,
+      a: 0.06+Math.random()*0.14
+    }))
+  };
+
+  // Player
+  const player = { x:120, y:280, r:14, vy:0, rot:0 };
+  const gravity = 0.42;
+  const jumpVel = -7.2;
+  const maxFall = 10.5;
+
+  // Obstacles
+  const obs = {
+    list: [],
+    spawnX: W + 40,
+    speed: 2.45,
+    gap: 155,
+    width: 68,
+    spacing: 215,
+    baseTopMin: 90,
+    baseTopMax: 360
+  };
+
+  let score = 0;
+
+  function makePalm(x){
+    const top = obs.baseTopMin + Math.random()*(obs.baseTopMax - obs.baseTopMin);
+    return { x, top, passed:false };
+  }
+
+  function resetGame(toState = State.INTRO){
+    state = toState;
+    score = 0;
+    scoreEl.textContent = '0';
+    player.x = 120; player.y = 280; player.vy = 0; player.rot = 0;
+
+    obs.list = [];
+    for (let i=0;i<3;i++){
+      obs.list.push(makePalm(obs.spawnX + i*obs.spacing));
+    }
+  }
+
+  function clamp(v,a,b){ return Math.max(a, Math.min(b, v)); }
+  function circleRectCollide(cx,cy,cr, rx,ry,rw,rh){
+    const nx = clamp(cx, rx, rx+rw);
+    const ny = clamp(cy, ry, ry+rh);
+    const dx = cx-nx, dy = cy-ny;
+    return (dx*dx + dy*dy) <= cr*cr;
+  }
+
+  // Input
+  function action(){
+    ensureAudio();
+
+    if (state === State.INTRO){
+      // click anywhere = BEGIN
+      state = State.PLAY;
+      player.vy = jumpVel;
+      beep(740,0.05,'triangle',0.05);
+      return;
+    }
+
+    if (state === State.START){
+      state = State.PLAY;
+      player.vy = jumpVel;
+      beep(740,0.05,'triangle',0.05);
+      return;
+    }
+
+    if (state === State.OVER){
+      resetGame(State.PLAY);
+      player.vy = jumpVel;
+      beep(740,0.05,'triangle',0.05);
+      return;
+    }
+
+    if (state === State.PLAY){
+      player.vy = jumpVel;
+      beep(820,0.045,'square',0.04);
+    }
+  }
+
+  function restart(){
+    resetGame(State.INTRO);
+  }
+
+  window.addEventListener('keydown', (e)=>{
+    if (e.code === 'Space'){ e.preventDefault(); action(); }
+    if (e.key.toLowerCase() === 'r'){ restart(); }
+  }, {passive:false});
+
+  canvas.addEventListener('pointerdown', (e)=>{
+    e.preventDefault();
+    action();
+  }, {passive:false});
+
+  // Draw background
+  function drawDubaiBackground(){
+    const sky = ctx.createLinearGradient(0,0,0,H);
+    sky.addColorStop(0.0,'#1b2b3a');
+    sky.addColorStop(0.35,'#3b2f45');
+    sky.addColorStop(0.62,'#b07a3a');
+    sky.addColorStop(0.78,'#d9b16a');
+    sky.addColorStop(1.0,'#cfa15c');
+    ctx.drawImage(bgImage, 0, 0, W, H);
+    
+    ctx.fillStyle = "rgba(0,0,0,0.35)";
+    ctx.fillRect(0,0,W,H);
+
+    // glow
+    ctx.save();
+    ctx.globalAlpha = 0.18;
+    const gx=W*0.72, gy=H*0.26;
+    const glow = ctx.createRadialGradient(gx,gy,10,gx,gy,180);
+    glow.addColorStop(0,'#ffd36b');
+    glow.addColorStop(1,'rgba(255,211,107,0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath(); ctx.arc(gx,gy,180,0,Math.PI*2); ctx.fill();
+    ctx.restore();
+
+    // clouds
+    for (const c of bg.clouds){
+      c.x -= c.s;
+      if (c.x < -60) c.x = W+60;
+      ctx.save();
+      ctx.globalAlpha=0.22;
+      ctx.fillStyle='#fff';
+      ctx.beginPath();
+      ctx.arc(c.x,c.y,c.r,0,Math.PI*2);
+      ctx.arc(c.x+c.r*0.9,c.y+6,c.r*0.8,0,Math.PI*2);
+      ctx.arc(c.x-c.r*0.9,c.y+8,c.r*0.7,0,Math.PI*2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // burj khalifa (stylized)
+    const bx=W*0.78, baseY=H*0.62;
+    ctx.save();
+    ctx.globalAlpha=0.35;
+    ctx.fillStyle='#1a1a1a';
+    ctx.roundRect(bx-14, baseY-170, 28,170,10); ctx.fill();
+    ctx.fillStyle='#0f0f0f';
+    ctx.roundRect(bx-9, baseY-230, 18,230,10); ctx.fill();
+    ctx.fillStyle='#060606';
+    ctx.roundRect(bx-5, baseY-285, 10,285,10); ctx.fill();
+    ctx.strokeStyle='rgba(255,255,255,.25)';
+    ctx.lineWidth=2;
+    ctx.beginPath(); ctx.moveTo(bx, baseY-285); ctx.lineTo(bx, baseY-330); ctx.stroke();
+    ctx.restore();
+
+    // dunes
+    ctx.save();
+    ctx.globalAlpha=0.35;
+    ctx.fillStyle='#e4c07d';
+    ctx.beginPath();
+    ctx.moveTo(0,H*0.72);
+    ctx.quadraticCurveTo(W*0.25,H*0.62, W*0.5,H*0.72);
+    ctx.quadraticCurveTo(W*0.75,H*0.82, W,H*0.74);
+    ctx.lineTo(W,H); ctx.lineTo(0,H); ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    // dust
+    for (const d of bg.dust){
+      d.x -= 0.18;
+      if (d.x < -10) d.x = W+10;
+      ctx.save();
+      ctx.globalAlpha=d.a;
+      ctx.fillStyle='#fff';
+      ctx.beginPath(); ctx.arc(d.x,d.y,d.r,0,Math.PI*2); ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawPalmPair(p){
+    const x=p.x;
+    const gapTop=p.top;
+    const gapBottom=p.top+obs.gap;
+
+    function trunkRect(y,h){
+      ctx.save();
+      ctx.fillStyle='#2c6b2f';
+      ctx.roundRect(x,y,obs.width,h,10);
+      ctx.fill();
+
+      ctx.globalAlpha=0.25;
+      ctx.fillStyle='#b6ffbf';
+      ctx.roundRect(x+8,y+8,10,Math.max(0,h-16),8);
+      ctx.fill();
+      ctx.restore();
+
+      // leaves
+      ctx.save();
+      const capY = (y===0) ? (gapTop-14) : (gapBottom+14);
+      const dir  = (y===0) ? -1 : 1;
+      for (let i=-2;i<=2;i++){
+        ctx.beginPath();
+        ctx.moveTo(x+obs.width/2, capY - dir*2);
+        ctx.quadraticCurveTo(
+          x+obs.width/2 + i*18,
+          capY + dir*(18+Math.abs(i)*8),
+          x+obs.width/2 + i*32,
+          capY + dir*(34+Math.abs(i)*10)
+        );
+        ctx.lineWidth=6;
+        ctx.strokeStyle='#2fd64d';
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    trunkRect(0, gapTop);
+    trunkRect(gapBottom, H-gapBottom);
+  }
+
+  
+  function drawPlayer(){
+  ctx.save();
+
+  const targetRot = clamp(player.vy * 0.06, -0.45, 0.75);
+  player.rot += (targetRot - player.rot) * 0.15;
+
+  ctx.translate(player.x, player.y);
+  ctx.rotate(player.rot);
+
+  ctx.shadowColor = "gold";
+  ctx.shadowBlur = 20;
+
+  ctx.drawImage(
+    playerImg,
+    -35,
+    -45,
+    70,
+    90
+  );
+
+  ctx.restore();
+   }
+  
+
+  function drawIntro() {
+  ctx.save();
+
+  const cardW = 340, cardH = 240;
+  const cx = W/2, cy = H/2 - 20;
+
+  // glass card
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.strokeStyle = 'rgba(255,255,255,0.15)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.roundRect(cx - cardW/2, cy - cardH/2, cardW, cardH, 20);
+  ctx.fill();
+  ctx.stroke();
+
+  // TITLE
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffd84a';
+  ctx.font = '700 34px system-ui';
+  ctx.fillText("Kuli’s Journey", cx, cy - 40);
+
+  // subtitle
+  ctx.fillStyle = 'rgba(255,255,255,0.9)';
+  ctx.font = '500 16px system-ui';
+  ctx.fillText("Dubai adventure begins", cx, cy - 10);
+
+  // BUTTON
+// BUTTON
+const bw = 170, bh = 50;
+const bx = cx - bw/2;
+const by = cy + 40;
+
+// glow эффект
+ctx.shadowColor = '#ffd84a';
+ctx.shadowBlur = 15 + Math.sin(pulse) * 10;
+
+ctx.fillStyle = '#ffd84a';
+ctx.beginPath();
+ctx.roundRect(bx, by, bw, bh, 14);
+ctx.fill();
+
+// убираем свечение для текста
+ctx.shadowBlur = 0;
+
+ctx.fillStyle = '#111';
+ctx.font = '700 18px system-ui';
+ctx.fillText("BEGIN", cx, by + 32);
+
+
+  ctx.restore();
+}
+
+  function drawGameOver(){
+    ctx.save();
+
+    const v = ctx.createRadialGradient(W/2,H/2,50, W/2,H/2,360);
+    v.addColorStop(0,'rgba(0,0,0,0)');
+    v.addColorStop(1,'rgba(0,0,0,0.55)');
+    ctx.fillStyle=v;
+    ctx.fillRect(0,0,W,H);
+
+    const cardW=320, cardH=170;
+    const cx=(W-cardW)/2, cy=(H-cardH)/2;
+
+    ctx.fillStyle='rgba(0,0,0,0.42)';
+    ctx.strokeStyle='rgba(255,255,255,0.14)';
+    ctx.lineWidth=1;
+    ctx.roundRect(cx,cy,cardW,cardH,18);
+    ctx.fill(); ctx.stroke();
+
+    ctx.textAlign='center';
+    ctx.fillStyle='#d4af37';
+    ctx.font='800 34px system-ui, -apple-system, Segoe UI, Roboto, Arial';
+    ctx.fillText('FLAPPY KULI', W/2, cy+54);
+
+    ctx.fillStyle='rgba(255,255,255,0.92)';
+    ctx.font='700 15px system-ui, -apple-system, Segoe UI, Roboto, Arial';
+    ctx.fillText(`Счёт: ${score}  |  High: ${highScore}`, W/2, cy+92);
+
+    ctx.fillStyle='rgba(255,255,255,0.90)';
+    ctx.font='700 14px system-ui, -apple-system, Segoe UI, Roboto, Arial';
+    ctx.fillText('Ещё раз — нажми', W/2, cy+118);
+
+    ctx.restore();
+  }
+
+  function gameOver(){
+    state = State.OVER;
+    ensureAudio();
+    beep(220,0.08,'sawtooth',0.06);
+    setTimeout(()=>beep(160,0.10,'sawtooth',0.05), 70);
+
+    if (score > highScore){
+      highScore = score;
+      localStorage.setItem(HS_KEY, String(highScore));
+      highEl.textContent = String(highScore);
+    }
+  }
+
+  function update(){
+    pulse += 0.05;
+    if (state !== State.PLAY) return;
+
+    player.vy += gravity;
+    player.vy = Math.min(player.vy, maxFall);
+    player.y += player.vy;
+
+    if (player.y - player.r < 0){
+      player.y = player.r;
+      player.vy = 0;
+    }
+    if (player.y + player.r > H){
+      gameOver();
+      return;
+    }
+
+    for (const p of obs.list){
+      p.x -= obs.speed;
+
+      const gapTop=p.top;
+      const gapBottom=p.top+obs.gap;
+
+      const rx=p.x, rw=obs.width;
+
+      if (circleRectCollide(player.x, player.y, player.r, rx, 0, rw, gapTop)){
+        gameOver(); return;
+      }
+      if (circleRectCollide(player.x, player.y, player.r, rx, gapBottom, rw, H-gapBottom)){
+        gameOver(); return;
+      }
+
+      if (!p.passed && p.x + obs.width < player.x - player.r){
+        p.passed = true;
+        score++;
+        scoreEl.textContent = String(score);
+        ensureAudio();
+        beep(980,0.05,'sine',0.05);
+      }
+    }
+
+    const first = obs.list[0];
+    if (first && first.x + obs.width < -20){
+      obs.list.shift();
+      const lastX = obs.list.length ? obs.list[obs.list.length-1].x : obs.spawnX;
+      obs.list.push(makePalm(lastX + obs.spacing));
+    }
+  }
+
+  function render(){
+    drawDubaiBackground();
+
+    for (const p of obs.list) drawPalmPair(p);
+    drawPlayer();
+
+    // top fade
+    ctx.save();
+    const f = ctx.createLinearGradient(0,0,0,120);
+    f.addColorStop(0,'rgba(0,0,0,0.22)');
+    f.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle=f;
+    ctx.fillRect(0,0,W,120);
+    ctx.restore();
+
+    if (state === State.INTRO) drawIntro();
+    if (state === State.OVER)  drawGameOver();
+  }
+
+  // Loop
+  let last = performance.now();
+  function loop(now){
+    const dt = Math.min(0.033, (now-last)/1000);
+    last = now;
+    update(dt);
+    render(dt);
+    requestAnimationFrame(loop);
+  }
+
+  // Start
+  resetGame(State.INTRO);
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
